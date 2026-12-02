@@ -19,6 +19,9 @@ spec:
           ports: [{containerPort: 80}]
           env:
             - {name: JAVA_BACKEND, value: "backend-transaccional:8081"}
+            # "/" = mismo origen: vacio haria que el navegador llame a localhost:8081
+            - {name: API_URL, value: "/"}
+            - {name: ANALYTICS_URL, value: "/"}
             - {name: ANALYTICS_BACKEND, value: "backend-analitico:8000"}
           volumeMounts: [{name: status, mountPath: /etc/nginx/conf.d/status.conf, subPath: status.conf}]
           readinessProbe: {httpGet: {path: /, port: 80}, periodSeconds: 5}
