@@ -1,0 +1,121 @@
+# NODO 1 - FRONTEND
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: frontend, namespace: anthonygala-08, labels: {app: frontend, tier: web}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: frontend}}
+  template:
+    metadata: {labels: {app: frontend, tier: web}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: frontend}
+      tolerations:
+        - {key: role, operator: Equal, value: frontend, effect: NoSchedule}
+      containers:
+        - name: frontend
+          image: @@DOCKER_USER@@/avsa-frontend:@@TAG@@
+          ports: [{containerPort: 80}]
+          env:
+            - {name: JAVA_BACKEND, value: "backend-transaccional:8081"}
+            - {name: ANALYTICS_BACKEND, value: "backend-analitico:8000"}
+          volumeMounts: [{name: status, mountPath: /etc/nginx/conf.d/status.conf, subPath: status.conf}]
+          readinessProbe: {httpGet: {path: /, port: 80}, periodSeconds: 5}
+          resources: {requests: {cpu: 100m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi}}
+        - name: nginx-metrics
+          image: nginx/nginx-prometheus-exporter:1.4.0
+          args: ["--nginx.scrape-uri=http://127.0.0.1:8080/stub_status"]
+          ports: [{containerPort: 9113}]
+      volumes: [{name: status, configMap: {name: nginx-status}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: frontend, namespace: anthonygala-08, labels: {app: frontend}}
+spec:
+  type: NodePort
+  selector: {app: frontend}
+  ports:
+    - {name: http, port: 80, targetPort: 80, nodePort: 30000}
+    - {name: metrics, port: 9113, targetPort: 9113}
+---
+# NODO 2 - BACKEND 1 TRANSACCIONAL
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: backend-transaccional, namespace: anthonygala-08, labels: {app: backend-transaccional, tier: api}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: backend-transaccional}}
+  template:
+    metadata: {labels: {app: backend-transaccional, tier: api}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: backend1}
+      tolerations:
+        - {key: role, operator: Equal, value: backend1, effect: NoSchedule}
+      containers:
+        - name: backend-transaccional
+          image: @@DOCKER_USER@@/avsa-backend:@@TAG@@
+          ports: [{containerPort: 8081}]
+          env:
+            - {name: JAVA_TOOL_OPTIONS, value: "-Xms256m -Xmx768m -Xss512k"}
+          envFrom: &env
+            - configMapRef: {name: avsa-config}
+            # avsa-db lo crea el master cuando RDS y MongoDB ya estan cargados: hasta
+            # entonces el pod espera con la imagen ya descargada.
+            - configMapRef: {name: avsa-db}
+            - secretRef: {name: avsa-secrets}
+          startupProbe: {httpGet: {path: /actuator/health/liveness, port: 8081}, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /actuator/health/liveness, port: 8081}, periodSeconds: 10, timeoutSeconds: 5}
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: 1500m, memory: 1300Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: backend-transaccional, namespace: anthonygala-08, labels: {app: backend-transaccional}}
+spec:
+  type: NodePort
+  selector: {app: backend-transaccional}
+  ports:
+    - {name: http, port: 8081, targetPort: 8081, nodePort: 30001}
+---
+# NODO 3 - BACKEND 2 ANALITICO (API + consumidor Kafka)
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: backend-analitico, namespace: anthonygala-08, labels: {app: backend-analitico, tier: analytics}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: backend-analitico}}
+  template:
+    metadata: {labels: {app: backend-analitico, tier: analytics}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: backend2}
+      tolerations:
+        - {key: role, operator: Equal, value: backend2, effect: NoSchedule}
+      containers:
+        - name: backend-analitico
+          image: @@DOCKER_USER@@/avsa-analytics:@@TAG@@
+          # basicConfig: deja ver en el log los eventos que consume de Kafka
+          command: ["python", "-c", "import logging, uvicorn; logging.basicConfig(level=logging.INFO); uvicorn.run('app.main:app', host='0.0.0.0', port=8000)"]
+          ports: [{containerPort: 8000}]
+          envFrom: &env
+            - configMapRef: {name: avsa-config}
+            # avsa-db lo crea el master cuando RDS y MongoDB ya estan cargados: hasta
+            # entonces el pod espera con la imagen ya descargada.
+            - configMapRef: {name: avsa-db}
+            - secretRef: {name: avsa-secrets}
+          startupProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 5, timeoutSeconds: 10, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /health, port: 8000}, periodSeconds: 15, timeoutSeconds: 10}
+          resources: {requests: {cpu: 200m, memory: 256Mi}, limits: {cpu: 800m, memory: 700Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: backend-analitico, namespace: anthonygala-08, labels: {app: backend-analitico}}
+spec:
+  type: NodePort
+  selector: {app: backend-analitico}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000, nodePort: 30002}
+---

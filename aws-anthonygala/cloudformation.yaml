@@ -1,0 +1,265 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: AVSA T08 Anthony Gala - VPC, EC2 (K3s multinodo + MongoDB), RDS SQL Server y EBS. Kafka, Prometheus y Grafana en el nodo 4.
+# Archivo generado por build.py: edita src/ y k8s/, no este archivo.
+Parameters:
+  DockerUser: {Type: String, Default: anthonygala}
+  ImageTag: {Type: String, Default: '2.0'}
+  KeyName: {Type: 'AWS::EC2::KeyPair::KeyName', Default: vockey, Description: vockey en AWS Academy Learner Lab}
+  InstanceProfile: {Type: String, Default: LabInstanceProfile, Description: Debe permitir rds DescribeDBInstances. Vacio = usar avsa-rds a mano}
+  AllowedCidr: {Type: String, Default: 0.0.0.0/0, Description: IPs que pueden entrar a los puertos publicos}
+  DbCidr: {Type: String, Default: 0.0.0.0/0, AllowedPattern: '[0-9.]+/[0-9]{1,2}', Description: IPs que pueden usar Compass y SSMS. Por defecto cualquier red}
+  SqlPassword: {Type: String, NoEcho: true, Default: AnthonyGala2026x, AllowedPattern: '[A-Za-z0-9]{8,40}', Description: Tambien es la clave admin de Grafana}
+  MongoPassword: {Type: String, NoEcho: true, Default: AnthonyMongo2026x, AllowedPattern: '[A-Za-z0-9]{8,40}'}
+  ClusterToken: {Type: String, NoEcho: true, Default: anthonygala-final-2026, AllowedPattern: '[A-Za-z0-9-]{16,60}'}
+  K3sVersion: {Type: String, Default: v1.34.13+k3s1}
+  RdsClass: {Type: String, Default: db.t3.small, AllowedValues: [db.t3.micro, db.t3.small, db.t3.medium]}
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+Conditions:
+  HasProfile: !Not [!Equals [!Ref InstanceProfile, '']]
+Resources:
+  # ---------- Amazon VPC ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: anthonygala-vpc}]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: anthonygala-subnet-a}]
+  SubnetRouteA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: anthonygala-subnet-b}]
+  SubnetRouteB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
+  # ---------- Security Groups ----------
+  ClusterSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-cluster-sg'
+      GroupDescription: Cluster Kubernetes
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AllowedCidr, Description: SSH}
+        - {IpProtocol: tcp, FromPort: 30000, ToPort: 30000, CidrIp: !Ref AllowedCidr, Description: Frontend}
+        - {IpProtocol: tcp, FromPort: 30001, ToPort: 30001, CidrIp: !Ref AllowedCidr, Description: Backend 1 Swagger}
+        - {IpProtocol: tcp, FromPort: 30002, ToPort: 30002, CidrIp: !Ref AllowedCidr, Description: Backend 2 Swagger}
+        - {IpProtocol: tcp, FromPort: 30090, ToPort: 30090, CidrIp: !Ref AllowedCidr, Description: Prometheus}
+        - {IpProtocol: tcp, FromPort: 30300, ToPort: 30300, CidrIp: !Ref AllowedCidr, Description: Grafana}
+        - {IpProtocol: tcp, FromPort: 1433, ToPort: 1433, CidrIp: !Ref DbCidr, Description: SSMS por el master}
+        - {IpProtocol: tcp, FromPort: 27017, ToPort: 27017, CidrIp: !Ref DbCidr, Description: Compass por el master}
+      Tags: [{Key: Name, Value: anthonygala-cluster-sg}]
+  ClusterInternal:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt ClusterSG.GroupId
+      IpProtocol: '-1'
+      SourceSecurityGroupId: !GetAtt ClusterSG.GroupId
+      Description: Trafico interno entre nodos
+  MongoSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-mongodb-sg'
+      GroupDescription: MongoDB 27017 solo desde el cluster
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AllowedCidr, Description: SSH}
+        - {IpProtocol: tcp, FromPort: 27017, ToPort: 27017, SourceSecurityGroupId: !GetAtt ClusterSG.GroupId, Description: MongoDB desde el cluster}
+      Tags: [{Key: Name, Value: anthonygala-mongodb-sg}]
+  RdsSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-rds-sg'
+      GroupDescription: SQL Server 1433 solo desde el cluster
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 1433, ToPort: 1433, SourceSecurityGroupId: !GetAtt ClusterSG.GroupId, Description: SQL Server desde el cluster}
+      Tags: [{Key: Name, Value: anthonygala-rds-sg}]
+  # ---------- Amazon RDS (se crea en paralelo al cluster) ----------
+  RdsSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subredes RDS AVSA Anthony Gala
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+  Rds:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-sqlserver'
+      Engine: sqlserver-ex
+      LicenseModel: license-included
+      DBInstanceClass: !Ref RdsClass
+      AllocatedStorage: '20'
+      StorageType: gp2
+      MasterUsername: anthonygala
+      MasterUserPassword: !Ref SqlPassword
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+      DeletionProtection: false
+      EnablePerformanceInsights: false
+      DBSubnetGroupName: !Ref RdsSubnets
+      VPCSecurityGroups: [!GetAtt RdsSG.GroupId]
+  # ---------- Amazon EC2 + EBS (todas las instancias en paralelo) ----------
+  Mongo:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRouteA]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.small
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfile, !Ref AWS::NoValue]
+      SubnetId: !Ref SubnetA
+      PrivateIpAddress: 10.40.1.20
+      SecurityGroupIds: [!GetAtt MongoSG.GroupId]
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: ec2-mongodb}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          mkdir -p /opt/avsa && cd /opt/avsa
+          echo '/Td6WFoAAATm1rRGAgAhARwAAAAQz1jM4Hf/EkFdADmZbMguKZBLCAtLlhTsBXD3tf1dk0dYjbUk5ZjFYRhJrg/+/PMLwlGG8rwdzrhcdJ1GZk820CRjjOKaAi1JwNmEJO8l4tfgvMTQ376sX0AKH2yMimFVgpWxSjbIYD4UODnVjYWLlwpZq5F9GyRwBiYqM/y1Dhv6ga5Ioemddp6U8c3Pxs4J9lVIW4baKR0iDBvgy64f3ZTYaYNquCmPZMh9eW3OGyg3lKgYjuvtS+9sqQEnTSRNsxwQswoWIB4fivnsIQ1PBMjEMSRnDBdr/y1sUz5EDeOVkvshOUxrulqpyl2nU+cD7xo9Rh1/fuBoosBW2CdpEYXtmLaq0Wp07JvaM/cjX0/zGUbTEIQRRtBU3++Lg96aD++9KydRjak4ds+WjnyCEHYlt0xL2cMFOcyAA3tZ+qMi1MX8AB8aY7r6SsmBVnN4cIB7i6BBbgEbYL73a9ezAUK4dr7TfySn6BNA1lQtzbGqVMF/jQ9xPmjkNr+/f2U+W2CbRPeAtLA4b3ccoevOdCsPZyEdYTbUMdCIpHW3lhpGGKJpnL6njabTQUyxQOWr9vWBuRh9MuOaaT1mpXdQeEPmGKU6DPIR+txmkrWyb7pDT+tDIGWrHPP3ergbf/IlU3vVe2xdUPPS4PFsH6uEBvIB5FB77Tei+r/ylMdB9w2NZWomqDNBPERCz8VSR2sRvLu3VgmXI3a6J7mXI1E/EhWPLuLmUE3kZuoGarmzF43UYV/y1NH2LsEBuDMbdThpv4dzMN5jbt/8Ruz5kn665N6GU6YWHmcRboIqxZtENnzZtYfmhY76njvnV3gnSZy/n2g+pDc0qpuUZkIS+MunAeSBQab+D00H10lGxaf2z2v+m90bck9ft+BKlMSwHW/GWKmzxPgU7w90onyq6Oskpub4TFmY7NGOdsK0klcLdrzYtY03ofT5gIX6HIKSTNtkL1+Vt2vy8EyiFnLaR4OTmNopta4dfdBhNvy4dVfq5QFj16twxnvZ7DIDds/UjJaJQRf7sWghDHNbJDADcoL0OO6KKXZ8L+VZYo0rCPHTQ4I57IbllKbbF0HXsA4jevNPrEXuaMp+h2d0kOp/WcKR7nFYnBWXvyzaOJAyDu5vlhOthsEHIcAc+w420pnM6OPONOFHcCzLrKWdgXCYmXSXukq5vg6DOHwT1mXP94rWm/qQqG/dr3Ndlb7GN8L4+aYcYbpz5zLrTm51farJ9XfEv4h4pZ4DAL0jfuTiB/2SMsAm6CJy7rtDWf2qKDj7a3vQ92BsTGmaKYaA1mph+tvr0JHNVW5dqvI8INU3SXuVE23PLs+Ue+FmsoosYvORG8XOkxaqNjONP7ktUHNt4GXQiXwQDoawJD7N2dUW2GESsOXKutWG67DSpBnz6fUukgl4SLDZAtus/0MRhobz8K3Fz0fLGxgfkz7UqLxGu3HhnmiyVYRIHi23UfHaJqeCo1hIClJusMoy381VwnmfbctLMV5bQUnX72m89chgaALfTmVmvy7wdwo2abjQY/8XIlDV7F20KtRLIPnx9GWJ/NcbJ/hcDRYbkOSzW1giM2zUAbzY931gNLxsUwwf4L7SwYMwVoe42bA9QMKUnaiVUmHfXoh3bfgIT644vQ4PsZj+29DXX9e3bZoJr6RjX8sPHFdYqudB+bAbuJTaFKmuGJhba8BGtYbqPPYA9P6epavaq7z6F0UMxGl+X5mt4GJkDqt2JQzgSqqzB/KQRZ/7GGrKzO714Hf4Yu6sY3iP0CZGUpGTe0jCiWMcdtwa3hVhzWJwfl9GvjMStkGkAodmD4JSgamB+wwB3H1IedetT5F+czz6JSIQIbFtd4JfD+ksDMIA7zC8b/slqXMennZnrd3sEJm8MKrLis7Ne0W/0wHYlxxb2a+zrnFLXIWT8KKmTPuXB3QXEikMZURmu2j9aUSdKE8xniJfcYUqH96O0bDySkF9yXlTAtNc6E83CSlE7jaPHHRJCaURiQeH+c3tDLv8n0wSBAkUT4qlE/1LtUTDFbc+EhzK2vd5geDm7LT6JybW/n1VAsw0fAdKTfZE2o9BfjNjxhTT+6uRxSu/mJ5Quf6FlemMkYWUZexGfyaF6LSicPSrhtZpEE+QMxYIctbRkWCPRX6ivp9yOqvg8z8yDv1lZdpjGxKN0+54NcgQqYNtoVIqOB/iHdi43frb5WLy6vG4JK1bqsveT+suxpWlzQzDICOPuONWE+pzGPTiUsfUe5NxZJn5DQt6usfi0ldDXVDb1NehFFxVX1PHpJ+7RkAkkkS/WiN2g20OcooZRyK6NB2GafZScIQNF5rpAx90XLdFsPjWpWPyuXqOjYTwQBvIuMdUWMv2isU5C2fX4BEIcoL7tSsM2ZRi9BihEgDZPXEIJTM4Ls6BPqIBH0NN6Y1kM/SxfmSusAk2/GkOSHvb3FyeXBnbbSGk5p6BvENvs3dv4DoT7lrvknURbLnjOzj5v95wF/S0+11X403DyyQroXG/E4zVnv6SDcc3JpBQloPP9WnExhktl96KBsnG8pri+Co2lM71ZB75PuyP5MduKqih8P3vKjDxZ+Jk8yS2T18txdeSuD0zJVBA2TZCT7Du4JY6rR3LGMYT8ZJeRbLgwtnRvWVsihPHct5JsJg4GXoNGKhkqmpe5CXUH3cgV2jU71RmCVULoCOxSMzAKlpLAw2AHocIhPnD/Z809iXEH7vecbeXMstJm31oIWwstGF6JiuGXQpNy3c8eLbwKRWt1BrnjA1IgCgurWiltu4IOYLyxYsqVWOLJwOh3wKsMOhqYe2qgS2BSahZ2ZulTrfIIaI1kGrvwiFJraTI+ZIqFDSJZvt+GEE1pyOpLlzoJShH7wdOHYEoGpM3HYHhZJ0XPsZHC8in2iUHTpCuDl8/DFcQhsvLMwFA1leWr+fILMBiqjzUVOx+Oe7yxuz2yCNxqO1BuU41UuZB18L0EvJLp/XMFpIQpaDswqttxdoNHTK5rTfsbIdZZVR4N+i1qcYXqSWC7Lr84zUD2zcm0XshyIpdqkHdusNRgleXiJXZwUwKc+fg0t2NG7uXWi4ZJgFzKs8YVREkKDRgP4qnqtjSNLzy7oVjR/Jf4HLIJLYl/ILz/MnshdjB5uRo17A+8caPOnNIsyZtvezTrDeTv0kgfBHeVsNle/K6QKHs1YJKuo1d6A9XA0goB7Ftr+cjYWeZyRpO5A6YQlk4YHDbQ2FteroL2+H9VSugnzbSjbDK/UchaqAOyKTA4Egz5/aZzyIomfFofDXiIFBUpcqyvkYbn0ZM9xJByBwrafVcdAFS9EfYJywoMEnSSIXyYmrhzybCbu8E4A8Tok3fRPp7dSMFlltv4BIFCx8amX6CJjtjA0sug1CCsXnNKtT7PnIbUZpm6umq03li1t9xyakRH+y/csdyOfk9vs00rdJOZ8Q0yCgNcztPbkY5udkyedfZepJ6D42O2EbFpRQod04BWUSYlA6P3V9EOXvUa4Y5Mrp1XzN+y24jAQwxoNjmfiZRC9B7TRdUTOukVs2iL11UgDyHNodl39up2qytCGLo6x5FrCRI6+sZ5TP4/a/RlDuPsz6r1ldjwsOqr29AyMVB1oL0g5JxHFssBmSsv3O+DAIhwL3pbS7+Mvd6r+Nzt36RE7N0J7nUE3gfn2bVkovgwzT7G6CFe0AX45kgvdNpFp18PQ4b5QeREpjZgm128X7XJzYMfM4nI1/kMdDO1q+hwaEOfd+w/OPQhWfzyxCDzMa4232w35sXxUF91hX8nu5rUNmYEnOzf5ys0tqDdnOZIuqNbdE0B3JMmbCH34+0c4qOFf4hBMpI3JEF7bgLDLZ31BrFLv/GmnNo+ZNCZGde7u3agPSZd7TbeseyI0zwSl7cBegPt//Lk7jEdBNzut/6ST+5+ASZfkd13TCaujnvNB+MT2ROOsMQVpLTMV5bj2FETP9sn1PgdMYThLZedOucLlySXGPcHq8NAZcedp+y7hxLJsWLNIYzakLbbeLoOz12rh4i2CR0BkhcoRUTZmLNMGZU6sqbNyiQrwd1LtYz3YLIWXaipvgZ8uwnzQx7T4IgIDVcofJTW0LpYAremm2+1fgVq98YSVnIiThpgXSkyXY6kRHYaRGEXXN5SBgaKcNoxp+/fzvzhfbZWkgthgDYDvx8rUzTZvKSxrBlcSCje8M/Si819HFrZlR2eCGRSkRBQwpY1AKTha4ClOF+ysPqNi+PpChx3RCF/JMwGQXn61XPpVGPOEQI4cWN8UHdYoWw6ZIFEtM6/k3tRYJKtHEOV/n2WsZj5cS5D3/txDHipJ+bAuKMTnw3XwecuZYFbwKVCldxMzlrBwCUC/QK7zpfsMLEktMA3lBQNqFhqq2yAOQk9/pnIRte1nj8s3nE9qbz/KO3khVrvn0Le1d4gFkdtMWIl7fTRHlWNtRrhutWm/X0E9dKQyo+PVtdfWqX40ddw9hr/o6hGpWS4HjPIKgaZo/TmVjC+bWN6FpibgEohJ1SWZyA7cfqgpY0St88I4LTdX/kNAa/rQoA4Ch1McZePIYQ9i1h4MrOKEsbC/HEUpYPPq6NesZwir0A8ucplSOwxI6ScRrwN2SnZKV08XR/O8T6efkVH5760MIz9HEloa/JHOOOzphImW5/9pbNRhXd/Mu3vp829+zb5qKH0fZer0daB7d0i/lSpdMEtoXEwPken9qH5JRgzpWrGjLzcagfjGsqkMtXLryvxBxtZi3b658TEgiZOqrd5CfthDulo2MdGbvPRBEEEw7bSA8z0Dl2LS4tPUHgusaR1awJhJ8+2W6PIoJXUsmayg8IL5GGF3zR8TIQp29zEEBkR0OfMAiIMzzqJMhLjq09McMz3bxheUdiDEEQAvqP6JnIV0XexVuEV1OlZTQ0NHdYkNy83Vk4Cjson7/YDzfcYMIbQj1ltpm4dcA9GECu6wJ/odk70R8X+ePHF/wGQoXM0pgOgn3LBh6ysUldv/8c9dfh5in6z+8RHW0jRzCQbNG9fMwfl9rcqnWENuWT7W8ezF7/OKi3BtIYUeb4abVOEe26WV5KSw4n/1QBs0z8Oavf7Oebe9qDXp/6IjtmIXhEHHh8T+DOHZgLBper0tIdmEBe+fPgMxFAImeU4HhEdPoUGbvc1slL03hYzjPVSex1ukK1can1mxTe6aiqg0/jcSJptOZz8nrGoX0zFmpdCFeRDRSWqrk3e1csYZeehWJGCy4UcsX6coexlFSGP6QmtmZLQbb6qjqbv7fMylp9j4kLka9AaDTf9RSQ4zkU2UNjS48YHnjegeGIuV5ZSscm13dofY5AWBGtiBbDUzuvfk1NL48gjCzgVG+LRdweQRNCopaiUymnlK+1xjhuR/YTrww9ueNL9SRGuP1IXHnM4SFM4+XoMnl/ObrVDCez4/7OrqQ2tzuob+IkI7cF9j+Rs0t0V9xuxuEJYw1j+khEo1Z18f52/oObYt6wrhMg++etz0htHPlc0DymllLgvqvul7UihwnxRmCzU2CEevHLuuMWErwtZk8gmGxHZoGOT+lnytkaxgit1z95Wm+vfEnYac5q0CJQ4m8TpSGB5pIfn1yxP/0NU7P6XKqVlh8qY5aowcVZAULzZ9ccoT5paFF++TxSoRA3miBOrFxGkpoEM619IgN/SmC5ye2nIlTH1rfVG2GoM0DQpqksNtxaszl72EznNVH2z4ztD8SBqGS2ModAogkub5VS/fkx82aFGH+/9rFs+5ZFW2LJ+zL0HoczLZRBrpkP+jB2nZDm31yEgtyc32E67IOdPjS0WHvj3EG5/jRu7OKmNlW3EOjXJ4B3SG5DjtI8Icx8MdAtX9Dy+Caf6aWD9un3C7yRmFV2m+E1e3oolz4jkXqMzBtmNin2gIYLC5/3vEkGUHw8CN0Euw+A5JJklyXJdkD1OdzYQu8Ag4godyEJk+oOJK5PLZ86jL6R+kAAv4NRm3bMB+iLXBhW6Z3WFgVMZX5bZqPI65Dms3E/I44TVJKoB0ma/R9shujUK2tsM53VdqhavI+s392lc27cF89cEMQjfhSadnkBBRKSWFWAo2Kt7B9rbfaWSyJbBlhwzHmo9+pBRE6idcd2paUpku3fhGYPgSgkKPp0MrfCBG39hpj27oY1xKvqTG1YBOLYYylynTzEXia4LvWH9VDUgj6t2PUHXbr5t5uRbKUysnOl1UZ+++UJanhKKUbaGGUITQAxjIWTEqqduGsu0H5TlHG0ieLXAfjSWercEQwiAAAAAJe+RwkT32YdAAHdJIDwAQBCpjIYscRn+wIAAAAABFla' | base64 -d | tar xJ
+          export MONGO_PASS='${MongoPassword}'
+          bash /opt/avsa/mongo.sh
+  Master:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRouteA]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.medium
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfile, !Ref AWS::NoValue]
+      SubnetId: !Ref SubnetA
+      PrivateIpAddress: 10.40.1.10
+      SecurityGroupIds: [!GetAtt ClusterSG.GroupId]
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: k8s-master}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          mkdir -p /opt/avsa && cd /opt/avsa
+          echo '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' | base64 -d | tar xJ
+          export DOCKER_USER='${DockerUser}' TAG='${ImageTag}' REGION='${AWS::Region}' RDS_ID='${AWS::StackName}-sqlserver' MONGO_IP=10.40.1.20
+          export SQL_PASS='${SqlPassword}' MONGO_PASS='${MongoPassword}' K3S_TOKEN='${ClusterToken}' K3S_VERSION='${K3sVersion}'
+          bash /opt/avsa/master.sh
+  NodeFrontend:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRouteA]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.small
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfile, !Ref AWS::NoValue]
+      SubnetId: !Ref SubnetA
+      PrivateIpAddress: 10.40.1.11
+      SecurityGroupIds: [!GetAtt ClusterSG.GroupId]
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: k8s-node-frontend}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/avsa-worker.log) 2>&1
+          until curl -sfk -o /dev/null -w '%{http_code}' https://10.40.1.10:6443/ping; do sleep 3; done
+          until curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${K3sVersion}' K3S_URL=https://10.40.1.10:6443 K3S_TOKEN='${ClusterToken}' sh -s - agent --node-name k8s-node-frontend --node-label role=frontend --node-taint role=frontend:NoSchedule; do sleep 5; done
+  NodeBackend1:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRouteA]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.medium
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfile, !Ref AWS::NoValue]
+      SubnetId: !Ref SubnetA
+      PrivateIpAddress: 10.40.1.12
+      SecurityGroupIds: [!GetAtt ClusterSG.GroupId]
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: k8s-node-backend1}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/avsa-worker.log) 2>&1
+          until curl -sfk -o /dev/null -w '%{http_code}' https://10.40.1.10:6443/ping; do sleep 3; done
+          until curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${K3sVersion}' K3S_URL=https://10.40.1.10:6443 K3S_TOKEN='${ClusterToken}' sh -s - agent --node-name k8s-node-backend1 --node-label role=backend1 --node-taint role=backend1:NoSchedule; do sleep 5; done
+  NodeBackend2:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRouteA]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.small
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfile, !Ref AWS::NoValue]
+      SubnetId: !Ref SubnetA
+      PrivateIpAddress: 10.40.1.13
+      SecurityGroupIds: [!GetAtt ClusterSG.GroupId]
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: k8s-node-backend2}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/avsa-worker.log) 2>&1
+          until curl -sfk -o /dev/null -w '%{http_code}' https://10.40.1.10:6443/ping; do sleep 3; done
+          until curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${K3sVersion}' K3S_URL=https://10.40.1.10:6443 K3S_TOKEN='${ClusterToken}' sh -s - agent --node-name k8s-node-backend2 --node-label role=backend2 --node-taint role=backend2:NoSchedule; do sleep 5; done
+  NodeObservability:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRouteA]
+    Properties:
+      ImageId: !Ref UbuntuAmi
+      InstanceType: t3.large
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !If [HasProfile, !Ref InstanceProfile, !Ref AWS::NoValue]
+      SubnetId: !Ref SubnetA
+      PrivateIpAddress: 10.40.1.14
+      SecurityGroupIds: [!GetAtt ClusterSG.GroupId]
+      BlockDeviceMappings: [{DeviceName: /dev/sda1, Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true}}]
+      Tags: [{Key: Name, Value: k8s-node-observability}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/avsa-worker.log) 2>&1
+          until curl -sfk -o /dev/null -w '%{http_code}' https://10.40.1.10:6443/ping; do sleep 3; done
+          until curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${K3sVersion}' K3S_URL=https://10.40.1.10:6443 K3S_TOKEN='${ClusterToken}' sh -s - agent --node-name k8s-node-observability --node-label role=observability --node-taint role=observability:NoSchedule; do sleep 5; done
+Outputs:
+  Frontend: {Value: !Sub 'http://${NodeFrontend.PublicIp}:30000'}
+  SwaggerBackend1: {Value: !Sub 'http://${NodeBackend1.PublicIp}:30001/swagger-ui.html'}
+  SwaggerBackend2: {Value: !Sub 'http://${NodeBackend2.PublicIp}:30002/docs'}
+  PrometheusTargets: {Value: !Sub 'http://${NodeObservability.PublicIp}:30090/targets'}
+  Grafana: {Value: !Sub 'http://${NodeObservability.PublicIp}:30300', Description: usuario admin y clave SqlPassword}
+  MasterSSH: {Value: !Sub 'ssh ubuntu@${Master.PublicIp}', Description: Luego ejecutar avsa-estado y avsa-demo}
+  CompassUri: {Value: !Sub 'mongodb://admin:${MongoPassword}@${Master.PublicIp}:27017/?authSource=admin&directConnection=true', Description: Pegar tal cual en MongoDB Compass}
+  SsmsServidor: {Value: !Sub '${Master.PublicIp},1433', Description: Server name en SSMS}
+  SsmsLogin: {Value: anthonygala}
+  SsmsClave: {Value: !Ref SqlPassword, Description: Clave de SSMS y de Grafana (usuario admin)}
+  MovilApiUrl: {Value: !Sub 'EXPO_PUBLIC_API_URL=http://${NodeBackend1.PublicIp}:30001', Description: Linea 1 del .env de la app movil}
+  MovilAuthUrl: {Value: !Sub 'EXPO_PUBLIC_AUTH_ENDPOINT=http://${NodeBackend1.PublicIp}:30001/api/auth/login', Description: Linea 2 del .env de la app movil}
+  RdsEndpoint: {Value: !Sub '${Rds.Endpoint.Address}:1433'}
+  MongoPrivado: {Value: !Sub '${Mongo.PrivateIp}:27017'}

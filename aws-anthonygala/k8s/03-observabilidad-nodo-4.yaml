@@ -1,0 +1,242 @@
+# NODO 4 - KAFKA, PROMETHEUS Y GRAFANA
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kafka, namespace: anthonygala-08, labels: {app: kafka, tier: streaming}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: kafka}}
+  template:
+    metadata: {labels: {app: kafka, tier: streaming}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: observability}
+      tolerations:
+        - {key: role, operator: Equal, value: observability, effect: NoSchedule}
+      initContainers:
+        - name: permisos
+          image: busybox:1.36
+          command: ["chown", "-R", "1000:1000", "/d"]
+          volumeMounts: [{name: data, mountPath: /d}]
+      containers:
+        - name: kafka
+          image: apache/kafka:3.8.1
+          ports: [{containerPort: 9092}]
+          env:
+            - {name: KAFKA_NODE_ID, value: "1"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka:9092"}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093"}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1"}
+            - {name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0"}
+            - {name: KAFKA_NUM_PARTITIONS, value: "3"}
+            - {name: KAFKA_LOG_DIRS, value: /tmp/kraft-combined-logs}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xmx768m -Xms384m"}
+          readinessProbe: {tcpSocket: {port: 9092}, periodSeconds: 5}
+          volumeMounts: [{name: data, mountPath: /tmp/kraft-combined-logs}]
+          resources: {requests: {cpu: 250m, memory: 768Mi}, limits: {cpu: 1000m, memory: 1400Mi}}
+      volumes: [{name: data, hostPath: {path: /var/lib/avsa-kafka, type: DirectoryOrCreate}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kafka, namespace: anthonygala-08, labels: {app: kafka}}
+spec:
+  type: ClusterIP
+  selector: {app: kafka}
+  ports:
+    - {name: kafka, port: 9092, targetPort: 9092}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kafka-exporter, namespace: anthonygala-08, labels: {app: kafka-exporter, tier: streaming}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: kafka-exporter}}
+  template:
+    metadata: {labels: {app: kafka-exporter, tier: streaming}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: observability}
+      tolerations:
+        - {key: role, operator: Equal, value: observability, effect: NoSchedule}
+      containers:
+        - name: kafka-exporter
+          image: danielqsj/kafka-exporter:v1.8.0
+          args: ["--kafka.server=kafka:9092"]
+          ports: [{containerPort: 9308}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kafka-exporter, namespace: anthonygala-08, labels: {app: kafka-exporter}}
+spec:
+  type: ClusterIP
+  selector: {app: kafka-exporter}
+  ports:
+    - {name: metrics, port: 9308, targetPort: 9308}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus, namespace: anthonygala-08}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: prometheus-anthonygala}
+rules:
+  - {apiGroups: [""], resources: [nodes, nodes/metrics, services, endpoints, pods], verbs: [get, list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: prometheus-anthonygala}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: prometheus-anthonygala}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: anthonygala-08}]
+---
+# Agente de metricas del host: va en todos los nodos, por eso tolera todos los taints.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: node-exporter, namespace: anthonygala-08, labels: {app: node-exporter}}
+spec:
+  selector: {matchLabels: {app: node-exporter}}
+  template:
+    metadata: {labels: {app: node-exporter}}
+    spec:
+      hostNetwork: true
+      hostPID: true
+      tolerations: [{operator: Exists}]
+      containers:
+        - name: node-exporter
+          image: prom/node-exporter:v1.8.2
+          args: ["--path.procfs=/host/proc", "--path.sysfs=/host/sys", "--path.rootfs=/host/root"]
+          ports: [{containerPort: 9100, name: metrics}]
+          volumeMounts:
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+            - {name: sys, mountPath: /host/sys, readOnly: true}
+            - {name: root, mountPath: /host/root, readOnly: true}
+      volumes:
+        - {name: proc, hostPath: {path: /proc}}
+        - {name: sys, hostPath: {path: /sys}}
+        - {name: root, hostPath: {path: /}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: prometheus-config, namespace: anthonygala-08}
+data:
+  prometheus.yml: |
+    global: {scrape_interval: 10s, evaluation_interval: 10s}
+    scrape_configs:
+      - job_name: prometheus
+        static_configs: [{targets: ['localhost:9090']}]
+      - job_name: frontend
+        static_configs: [{targets: ['frontend:9113']}]
+      - job_name: backend-transaccional
+        metrics_path: /actuator/prometheus
+        static_configs: [{targets: ['backend-transaccional:8081']}]
+      - job_name: backend-analitico
+        static_configs: [{targets: ['backend-analitico:8000']}]
+      - job_name: kafka
+        static_configs: [{targets: ['kafka-exporter:9308']}]
+      - job_name: nodos
+        kubernetes_sd_configs: [{role: node}]
+        relabel_configs:
+          - {source_labels: [__address__], regex: '(.+):.+', replacement: '$1:9100', target_label: __address__}
+          - {source_labels: [__meta_kubernetes_node_name], target_label: node}
+      - job_name: contenedores
+        scheme: https
+        metrics_path: /metrics/cadvisor
+        tls_config: {insecure_skip_verify: true}
+        authorization: {credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token}
+        kubernetes_sd_configs: [{role: node}]
+        relabel_configs:
+          - {source_labels: [__meta_kubernetes_node_name], target_label: node}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: anthonygala-08, labels: {app: prometheus, tier: observability}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata: {labels: {app: prometheus, tier: observability}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: observability}
+      tolerations:
+        - {key: role, operator: Equal, value: observability, effect: NoSchedule}
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.55.1
+          args: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=2d"]
+          ports: [{containerPort: 9090}]
+          readinessProbe: {httpGet: {path: /-/ready, port: 9090}, periodSeconds: 5}
+          volumeMounts: [{name: config, mountPath: /etc/prometheus}]
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: 800m, memory: 1Gi}}
+      volumes: [{name: config, configMap: {name: prometheus-config}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: anthonygala-08, labels: {app: prometheus}}
+spec:
+  type: NodePort
+  selector: {app: prometheus}
+  ports:
+    - {name: http, port: 9090, targetPort: 9090, nodePort: 30090}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grafana, namespace: anthonygala-08, labels: {app: grafana, tier: observability}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: grafana}}
+  template:
+    metadata: {labels: {app: grafana, tier: observability}}
+    spec:
+      enableServiceLinks: false
+      nodeSelector: {role: observability}
+      tolerations:
+        - {key: role, operator: Equal, value: observability, effect: NoSchedule}
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.3.0
+          ports: [{containerPort: 3000}]
+          env:
+            - {name: GF_SECURITY_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: avsa-secrets, key: GRAFANA_PASS}}}
+            - {name: GF_AUTH_ANONYMOUS_ENABLED, value: "true"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+            - {name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: /var/lib/grafana/dashboards/anthonygala.json}
+          readinessProbe: {httpGet: {path: /api/health, port: 3000}, periodSeconds: 5}
+          volumeMounts:
+            - {name: cfg, mountPath: /etc/grafana/provisioning/datasources/ds.yaml, subPath: datasource.yaml}
+            - {name: cfg, mountPath: /etc/grafana/provisioning/dashboards/db.yaml, subPath: dashboards.yaml}
+            - {name: cfg, mountPath: /var/lib/grafana/dashboards/anthonygala.json, subPath: anthonygala.json}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {cpu: 500m, memory: 512Mi}}
+      volumes: [{name: cfg, configMap: {name: grafana-config}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: anthonygala-08, labels: {app: grafana}}
+spec:
+  type: NodePort
+  selector: {app: grafana}
+  ports:
+    - {name: http, port: 3000, targetPort: 3000, nodePort: 30300}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: grafana-config, namespace: anthonygala-08}
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources: [{name: Prometheus, type: prometheus, uid: prom, access: proxy, url: 'http://prometheus:9090', isDefault: true}]
+  dashboards.yaml: |
+    apiVersion: 1
+    providers: [{name: agro, folder: AVSA Anthony Gala, type: file, options: {path: /var/lib/grafana/dashboards}}]
+  anthonygala.json: |
+    {"uid": "anthonygala", "title": "AVSA Anthony Gala - Cluster, servicios y Kafka", "schemaVersion": 39, "refresh": "5s", "time": {"from": "now-15m", "to": "now"}, "panels": [{"id": 1, "type": "stat", "title": "Servicios", "gridPos": {"x": 0, "y": 0, "w": 14, "h": 5}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "min by (job) (up)", "legendFormat": "{{job}}"}], "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {"1": {"text": "UP", "color": "green"}, "0": {"text": "DOWN", "color": "red"}}}], "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}}, "overrides": []}, "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background"}}, {"id": 2, "type": "stat", "title": "Eventos Kafka", "gridPos": {"x": 14, "y": 0, "w": 10, "h": 5}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum(kafka_topic_partition_current_offset{topic=~\"pedido-creado|movimiento-stock\"})", "legendFormat": "Publicados (Spring)"}, {"refId": "B", "expr": "sum(clamp_min(kafka_consumergroup_current_offset{consumergroup=\"avsa-analitico-group\"},0))", "legendFormat": "Procesados (analitico)"}, {"refId": "C", "expr": "sum(kafka_consumergroup_lag{consumergroup=\"avsa-analitico-group\"})", "legendFormat": "Pendientes (lag)"}], "fieldConfig": {"defaults": {"decimals": 0}, "overrides": []}, "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value"}}, {"id": 3, "type": "timeseries", "title": "CPU por nodo EC2", "gridPos": {"x": 0, "y": 5, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "100-avg by (node)(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))*100", "legendFormat": "{{node}}"}], "fieldConfig": {"defaults": {"min": 0, "max": 100, "unit": "percent"}, "overrides": []}}, {"id": 4, "type": "timeseries", "title": "Memoria por nodo EC2", "gridPos": {"x": 12, "y": 5, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "(1-node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes)*100", "legendFormat": "{{node}}"}], "fieldConfig": {"defaults": {"min": 0, "max": 100, "unit": "percent"}, "overrides": []}}, {"id": 5, "type": "timeseries", "title": "CPU por contenedor (cores)", "gridPos": {"x": 0, "y": 13, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum by (container,node)(rate(container_cpu_usage_seconds_total{namespace=\"anthonygala-08\",container!=\"\"}[1m]))", "legendFormat": "{{container}} @ {{node}}"}], "fieldConfig": {"defaults": {"min": 0}, "overrides": []}}, {"id": 6, "type": "timeseries", "title": "Memoria por contenedor", "gridPos": {"x": 12, "y": 13, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum by (container,node)(container_memory_working_set_bytes{namespace=\"anthonygala-08\",container!=\"\"})", "legendFormat": "{{container}} @ {{node}}"}], "fieldConfig": {"defaults": {"min": 0, "unit": "bytes"}, "overrides": []}}, {"id": 7, "type": "timeseries", "title": "Trafico HTTP por servicio (peticiones/s)", "gridPos": {"x": 0, "y": 21, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum(rate(nginx_http_requests_total[1m]))", "legendFormat": "frontend (nginx)"}, {"refId": "B", "expr": "sum(rate(http_server_requests_seconds_count{uri!~\"/actuator.*\"}[1m]))", "legendFormat": "backend 1 (Spring)"}, {"refId": "C", "expr": "sum(rate(http_requests_total{job=\"backend-analitico\"}[1m]))", "legendFormat": "backend 2 (analitico)"}], "fieldConfig": {"defaults": {"min": 0, "unit": "reqps"}, "overrides": []}}, {"id": 8, "type": "timeseries", "title": "Flujo Kafka (eventos/min por topico)", "gridPos": {"x": 12, "y": 21, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum by (topic)(rate(kafka_topic_partition_current_offset{topic=~\"pedido-creado|movimiento-stock\"}[1m]))*60", "legendFormat": "{{topic}}"}], "fieldConfig": {"defaults": {"min": 0}, "overrides": []}}, {"id": 9, "type": "timeseries", "title": "Red por nodo: recibido / enviado", "gridPos": {"x": 0, "y": 29, "w": 12, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum by (node)(rate(node_network_receive_bytes_total{device!~\"lo|veth.*|cni.*|flannel.*\"}[1m]))", "legendFormat": "rx {{node}}"}, {"refId": "B", "expr": "-sum by (node)(rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|cni.*|flannel.*\"}[1m]))", "legendFormat": "tx {{node}}"}], "fieldConfig": {"defaults": {"unit": "Bps"}, "overrides": []}}, {"id": 10, "type": "bargauge", "title": "Disco EBS usado por nodo", "gridPos": {"x": 12, "y": 29, "w": 6, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "max by (node)((1-node_filesystem_avail_bytes{mountpoint=\"/\"}/node_filesystem_size_bytes{mountpoint=\"/\"})*100)", "legendFormat": "{{node}}"}], "fieldConfig": {"defaults": {"min": 0, "max": 100, "unit": "percent"}, "overrides": []}}, {"id": 11, "type": "bargauge", "title": "Eventos por topico", "gridPos": {"x": 18, "y": 29, "w": 6, "h": 8}, "datasource": {"type": "prometheus", "uid": "prom"}, "targets": [{"refId": "A", "expr": "sum by (topic)(kafka_topic_partition_current_offset{topic=~\"pedido-creado|movimiento-stock\"})", "legendFormat": "{{topic}}"}], "fieldConfig": {"defaults": {"decimals": 0, "min": 0}, "overrides": []}}]}

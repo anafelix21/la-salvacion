@@ -1,0 +1,34 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: anthonygala-08, labels: {owner: anthonygala}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: avsa-config, namespace: anthonygala-08}
+data:
+  SERVER_PORT: "8081"
+  R2DBC_USERNAME: "anthonygala"
+  AVSA_SEEDING_ENABLED: "false"
+  KAFKA_BOOTSTRAP: "kafka:9092"
+  DATABASE_NAME: "db_avsa"
+  SQLSERVER_ENABLED: "true"
+  SQLSERVER_PORT: "1433"
+  SQLSERVER_DATABASE: "avsa_db"
+  SQLSERVER_USER: "anthonygala"
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: avsa-secrets, namespace: anthonygala-08}
+type: Opaque
+stringData:
+  R2DBC_PASSWORD: "@@SQL_PASS@@"
+  SQLSERVER_PASSWORD: "@@SQL_PASS@@"
+  MONGODB_URI: "mongodb://admin:@@MONGO_PASS@@@@@MONGO_IP@@:27017/db_avsa?authSource=admin"
+  GRAFANA_PASS: "@@SQL_PASS@@"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: nginx-status, namespace: anthonygala-08}
+data:
+  status.conf: |
+    server { listen 127.0.0.1:8080; location = /stub_status { stub_status; } }
