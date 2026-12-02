@@ -42,6 +42,7 @@ public class AuthRest {
         return Mono.just(Map.of(
             "token", token,
             "user",  Map.of(
+                "id",    username.toLowerCase(),
                 "name",  username,
                 "role",  "ADMIN",
                 "email", username + "@avsa.local"

@@ -15,11 +15,13 @@ Dependencia: aiokafka>=0.11.0
 import asyncio
 import json
 import logging
+from datetime import datetime, timezone
 
 from aiokafka import AIOKafkaConsumer
 from aiokafka.errors import KafkaConnectionError
 
 from app.config.settings import settings
+from app.database.connection import get_database
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,7 @@ _consumer: AIOKafkaConsumer | None = None
 _consumer_task: asyncio.Task | None = None
 
 TOPICS = ["pedido-creado", "movimiento-stock"]
+EVENTS_COLLECTION = "business_events"
 
 
 async def _process_pedido_creado(msg: dict) -> None:
@@ -98,6 +101,22 @@ async def _connect_with_retries(consumer: AIOKafkaConsumer) -> bool:
     return False
 
 
+async def _store_event(record) -> None:
+    """Guarda el evento en MongoDB; un evento reentregado no se duplica."""
+    key = record.key.decode("utf-8") if record.key else f"{record.partition}-{record.offset}"
+    event = {
+        "topic": record.topic,
+        "key": key,
+        "partition": record.partition,
+        "offset": record.offset,
+        "payload": record.value,
+        "processedAt": datetime.now(timezone.utc),
+    }
+    event_id = f"{record.topic}:{key}"
+    await get_database()[EVENTS_COLLECTION].replace_one({"_id": event_id}, event, upsert=True)
+    logger.info("Kafka guardado en MongoDB: %s", event_id)
+
+
 async def _dispatch_records(consumer: AIOKafkaConsumer) -> None:
     """Escucha el consumer y despacha cada record al handler correspondiente."""
     async for record in consumer:
@@ -105,6 +124,7 @@ async def _dispatch_records(consumer: AIOKafkaConsumer) -> None:
         if handler:
             try:
                 await handler(record.value)
+                await _store_event(record)
             except Exception as exc:  # noqa: BLE001
                 logger.error("Error procesando mensaje de %s: %s", record.topic, exc)
 
